@@ -1,5 +1,6 @@
 import pandas as pd
 from typing import Optional
+import numpy_financial as npf
 
 TRANCHES = {
     # name: (share attribute, principal column, loss column, interest/residual column, ending column)
@@ -317,6 +318,43 @@ class WaterfallEngine:
             rows.append(row)
 
         return pd.DataFrame(rows, index=mults, columns=sevs)
+
+    def tranche_returns(self, cap_principal_to_cash: bool = True) -> pd.DataFrame:
+        """
+        Realized annual IRR and weighted average life (WAL) for each tranche.
+
+        IRR treats the original balance as paid in at month 0 and every monthly
+        interest + principal payment (residual for Equity) as cash received.
+        WAL is in years and only applies to tranches that receive principal.
+        """
+        wf = self.run_waterfall(cap_principal_to_cash)
+        paid = wf.iloc[1:]                     # periods 1-48 (row 0 is the starting row)
+
+        rows = []
+        for name, (share_attr, prin_col, loss_col, cash_col, end_col) in TRANCHES.items():
+            original = self.balance * getattr(self, share_attr)
+
+            # Monthly cash received by the investor
+            cash = paid[cash_col] + (paid[prin_col] if prin_col else 0.0)
+            flows = [-original] + list(cash)
+
+            monthly_irr = npf.irr(flows)
+            annual_irr = (1 + monthly_irr) ** 12 - 1
+
+            # WAL: average time (years) until principal comes back
+            wal = None
+            if prin_col and paid[prin_col].sum() > 0:
+                wal = (paid["period"] * paid[prin_col]).sum() / paid[prin_col].sum() / 12
+
+            rows.append({
+                "tranche": name,
+                "irr": float(annual_irr),
+                "wal_years": wal,
+                "total_cash_received": float(cash.sum()),
+                "ending_balance_unpaid": float(wf[end_col].iloc[-1]),
+            })
+
+        return pd.DataFrame(rows).set_index("tranche")
 
 
 def _first_period(wf: pd.DataFrame, mask: pd.Series) -> Optional[int]:
