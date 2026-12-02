@@ -202,7 +202,8 @@ class WaterfallEngine:
             cash_after_b_int = cash_after_a_int - b_int
 
             # 4. Sequential principal
-            avail_prin = min(p["total_prin"], cash_after_b_int) if cap_principal_to_cash else p["total_prin"]
+            prin_due = p["total_prin"] + p["recoveries"]
+            avail_prin = min(prin_due, cash_after_b_int) if cap_principal_to_cash else prin_due
             a_prin = min(avail_prin, a_beg)
             b_prin = min(avail_prin - a_prin, b_beg)
 
