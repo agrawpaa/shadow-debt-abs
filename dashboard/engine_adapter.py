@@ -25,9 +25,15 @@ BASE_SMM = 1 - (1 - 0.12) ** (1 / 12)
 TRANCHE_LABELS = {"Class A": "Class A (Senior)", "Class B": "Class B (Mezzanine)", "Equity": "Equity (First Loss)"}
 
 
-def _engine(default_mult: float, sev: float, smm: float) -> "WaterfallEngine":
+# same 7 x 5 grid as the Excel sensitivity sheet
+M_GRID = [1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2]
+SEV_GRID = [0.55, 0.60, 0.65, 0.70, 0.75]
+
+
+def _engine(default_mult: float, sev: float, smm: float, recoveries_to_principal: bool = False) -> "WaterfallEngine":
     # the engine takes an annual CPR, the slider is a monthly SMM
-    return WaterfallEngine(default_mult=default_mult, sev=sev, cpr=1 - (1 - smm) ** 12)
+    return WaterfallEngine(default_mult=default_mult, sev=sev, cpr=1 - (1 - smm) ** 12,
+                           recoveries_to_principal=recoveries_to_principal)
 
 
 def run_abs_scenario(
@@ -35,11 +41,12 @@ def run_abs_scenario(
     sev: float = 0.65,
     smm: float = BASE_SMM,
     cap_principal_to_cash: bool = True,
+    recoveries_to_principal: bool = False,
 ) -> dict[str, Any]:
     if not USING_REPO_ENGINE:
         return _fallback_48m_waterfall(default_mult, sev, smm, cap_principal_to_cash)
 
-    engine = _engine(default_mult, sev, smm)
+    engine = _engine(default_mult, sev, smm, recoveries_to_principal)
     wf = engine.run_waterfall(cap_principal_to_cash=cap_principal_to_cash)
     pool = engine.pool
     summary = engine.tranche_summary(wf)
@@ -84,16 +91,18 @@ def run_sensitivity_matrix(
     sev_grid: list[float] | None = None,
     smm: float = BASE_SMM,
     cap_principal_to_cash: bool = True,
+    recoveries_to_principal: bool = False,
 ) -> pd.DataFrame:
     """Class B impairment in percent, rows = M, columns = severity."""
-    m_vals = m_grid or [0.75, 1.00, 1.25, 1.50, 1.75, 2.00, 2.25]
-    sev_vals = sev_grid or [0.45, 0.55, 0.65, 0.75, 0.85]
+    m_vals = m_grid or M_GRID
+    sev_vals = sev_grid or SEV_GRID
 
     matrix = np.zeros((len(m_vals), len(sev_vals)))
     for i, m in enumerate(m_vals):
         for j, s in enumerate(sev_vals):
             if USING_REPO_ENGINE:
-                summary = _engine(m, s, smm).tranche_summary(cap_principal_to_cash=cap_principal_to_cash)
+                summary = _engine(m, s, smm, recoveries_to_principal).tranche_summary(
+                    cap_principal_to_cash=cap_principal_to_cash)
                 matrix[i, j] = summary.loc["Class B", "impairment_pct"] * 100
             else:
                 summary = run_abs_scenario(m, s, smm, cap_principal_to_cash)["summary"]

@@ -146,10 +146,20 @@ def main() -> None:
         value=True,
         help="Uncheck for exact Excel tie-out mode in months 46-48.",
     )
+    recoveries_to_principal = st.sidebar.checkbox(
+        "Pass recoveries to noteholders (`recoveries_to_principal`)",
+        value=False,
+        help="Off matches the Excel: recoveries go to Equity. On pays them to Class A, then Class B.",
+    )
 
-    scenario = run_abs_scenario(default_mult, sev, smm, cap_principal_to_cash)
-    grid_df = run_sensitivity_matrix(smm=smm, cap_principal_to_cash=cap_principal_to_cash)
-    dist_info = compute_distance_to_impairment(grid_df, default_mult, sev)
+    scenario = run_abs_scenario(default_mult, sev, smm, cap_principal_to_cash, recoveries_to_principal)
+    grid_df = run_sensitivity_matrix(smm=smm, cap_principal_to_cash=cap_principal_to_cash,
+                                     recoveries_to_principal=recoveries_to_principal)
+    # breakeven M at the exact slider severity, in 0.05x steps (the heat map grid is too coarse for this)
+    breakeven_col = run_sensitivity_matrix(
+        m_grid=[round(0.75 + 0.05 * i, 2) for i in range(36)], sev_grid=[sev], smm=smm,
+        cap_principal_to_cash=cap_principal_to_cash, recoveries_to_principal=recoveries_to_principal)
+    dist_info = compute_distance_to_impairment(breakeven_col, default_mult, sev)
 
     st.title("The Shadow Debt Ledger: Consumer ABS Risk")
 
