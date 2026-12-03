@@ -39,7 +39,7 @@ def compute_implied_shock(
     weekly_parquet: str,
     as_of_date: date,
     originator: str | None = None,
-    base_sev: float = 0.55,
+    base_sev: float = 0.65,
     alpha_m: float = 0.25,
     alpha_s: float = 0.05,
 ) -> ImpliedShock:
@@ -105,7 +105,8 @@ def compute_distance_to_impairment(
     current_sev: float,
     impairment_threshold: float = 0.0001,
 ) -> dict[str, float | str]:
-    """Finds minimum increase in M (at nearest SEV) before Class B takes first-dollar loss."""
+    """Finds minimum increase in M (at nearest SEV column of grid_df) before Class B takes first-dollar loss.
+    app.py passes a single column at the slider's exact severity."""
     sev_cols = [float(c) for c in grid_df.columns]
     nearest_sev = min(sev_cols, key=lambda s: abs(s - current_sev))
     col_key = grid_df.columns[sev_cols.index(nearest_sev)]
