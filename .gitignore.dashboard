@@ -1,0 +1,4 @@
+# Shadow Debt ABS Dashboard data artifacts
+data/raw/complaints.csv*
+data/processed/cfpb/
+*.parquet
