@@ -1,6 +1,7 @@
+import numpy as np
 import pandas as pd
 from typing import Optional
-import numpy_financial as npf
+from scipy.optimize import brentq
 
 TRANCHES = {
     # name: (share attribute, principal column, loss column, interest/residual column, ending column)
@@ -43,6 +44,11 @@ class WaterfallEngine:
         The proportion for each type (must add up to 1)
     a_coupon, b_coupon : float
         The interest rate for A and B
+    recoveries_to_principal : bool, default False
+        False reproduces the Excel: recoveries on defaulted loans are collected as cash but are
+        not paid as note principal, so they fall through to the Equity residual and the notes end
+        up under-collateralized by cumulative recoveries. True adds recoveries to principal
+        available for Class A / Class B (standard ABS treatment).
     """
 
     def __init__(
@@ -59,7 +65,8 @@ class WaterfallEngine:
             a_coupon: float = 0.0575, 
             b_share: float = 0.17,
             b_coupon: float = 0.0825, 
-            eq_share: float = 0.08
+            eq_share: float = 0.08,
+            recoveries_to_principal: bool = False
             ):
         self.balance=balance
         self.wam=wam
@@ -74,6 +81,18 @@ class WaterfallEngine:
         self.b_share=b_share
         self.b_coupon=b_coupon
         self.eq_share=eq_share
+        self.recoveries_to_principal=recoveries_to_principal
+
+    def _validate(self):
+        """Reject inputs that would produce a meaningless deal."""
+        if abs(self.a_share + self.b_share + self.eq_share - 1.0) > 1e-9:
+            raise ValueError("a_share + b_share + eq_share must equal 1")
+        if not 0.0 <= self.sev <= 1.0:
+            raise ValueError("sev must be between 0 and 1")
+        if not 0.0 <= self.cdr_stressed < 1.0:
+            raise ValueError("stressed CDR (cdr * default_mult) must be in [0, 1)")
+        if not 0.0 <= self.cpr < 1.0:
+            raise ValueError("cpr must be in [0, 1)")
 
     @property
     def cdr_stressed(self) -> float:
@@ -94,6 +113,7 @@ class WaterfallEngine:
     def build_pool_schedule(self):
         """Returns a 49-row DataFrame for periods 0-48"""
 
+        self._validate()
         r = self.wac / 12
         smm = self.smm
         mdr = self.mdr  
@@ -201,9 +221,9 @@ class WaterfallEngine:
             b_int = min(b_beg * self.b_coupon / 12, cash_after_a_int)
             cash_after_b_int = cash_after_a_int - b_int
 
-            # 4. Sequential principal
-            prin_due = p["total_prin"] + p["recoveries"]
-            avail_prin = min(prin_due, cash_after_b_int) if cap_principal_to_cash else prin_due
+            # 4. Sequential principal (optionally including recoveries on defaulted loans)
+            prin_collected = p["total_prin"] + (p["recoveries"] if self.recoveries_to_principal else 0.0)
+            avail_prin = min(prin_collected, cash_after_b_int) if cap_principal_to_cash else prin_collected
             a_prin = min(avail_prin, a_beg)
             b_prin = min(avail_prin - a_prin, b_beg)
 
@@ -297,6 +317,7 @@ class WaterfallEngine:
                 b_share=self.b_share,
                 b_coupon=self.b_coupon,
                 eq_share=self.eq_share,
+                recoveries_to_principal=self.recoveries_to_principal,
                 )
 
         return engine
@@ -320,15 +341,18 @@ class WaterfallEngine:
 
         return pd.DataFrame(rows, index=mults, columns=sevs)
 
-    def tranche_returns(self, cap_principal_to_cash: bool = True) -> pd.DataFrame:
+    def tranche_returns(self, wf: Optional[pd.DataFrame] = None,
+                        cap_principal_to_cash: bool = True) -> pd.DataFrame:
         """
-        Realized annual IRR and weighted average life (WAL) for each tranche.
+        Realized annual IRR, weighted average life (WAL) and principal loss for each tranche.
 
         IRR treats the original balance as paid in at month 0 and every monthly
         interest + principal payment (residual for Equity) as cash received.
         WAL is in years and only applies to tranches that receive principal.
+        Total principal loss counts write-downs plus any balance still unpaid after month 48.
         """
-        wf = self.run_waterfall(cap_principal_to_cash)
+        if wf is None:
+            wf = self.run_waterfall(cap_principal_to_cash)
         paid = wf.iloc[1:]                     # periods 1-48 (row 0 is the starting row)
 
         rows = []
@@ -339,23 +363,39 @@ class WaterfallEngine:
             cash = paid[cash_col] + (paid[prin_col] if prin_col else 0.0)
             flows = [-original] + list(cash)
 
-            monthly_irr = npf.irr(flows)
-            annual_irr = (1 + monthly_irr) ** 12 - 1
-
             # WAL: average time (years) until principal comes back
-            wal = None
+            wal = np.nan
             if prin_col and paid[prin_col].sum() > 0:
                 wal = (paid["period"] * paid[prin_col]).sum() / paid[prin_col].sum() / 12
 
+            written_down = float(wf[loss_col].sum())
+            unpaid = float(wf[end_col].iloc[-1])
+
             rows.append({
                 "tranche": name,
-                "irr": float(annual_irr),
+                "original_balance": original,
+                "irr": _annual_irr(flows),
                 "wal_years": wal,
                 "total_cash_received": float(cash.sum()),
-                "ending_balance_unpaid": float(wf[end_col].iloc[-1]),
+                "principal_written_down": written_down,
+                "ending_balance_unpaid": unpaid,
+                "total_principal_loss_pct": (written_down + unpaid) / original,
+                "money_good": written_down + unpaid < 1.0,
+                # month a write-down (not a payoff) takes the balance to zero
+                "wipeout_period": _first_period(wf, (wf[end_col] <= 1e-6) & (wf[loss_col] > 1.0)),
             })
 
         return pd.DataFrame(rows).set_index("tranche")
+
+
+def _annual_irr(flows) -> float:
+    """Monthly IRR (same as CF0/C01.../IRR on a BA II Plus), annualized as (1 + i)^12 - 1."""
+    flows = np.asarray(flows, dtype=float)
+    if flows[1:].sum() <= 0:
+        return -1.0
+    t = np.arange(len(flows))
+    monthly = brentq(lambda i: (flows / (1 + i) ** t).sum(), -0.99, 1.0)
+    return (1 + monthly) ** 12 - 1
 
 
 def _first_period(wf: pd.DataFrame, mask: pd.Series) -> Optional[int]:
