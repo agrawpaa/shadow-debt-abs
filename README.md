@@ -11,7 +11,7 @@ Python port of `Waterfall Model - Week 1 Deliverable 1`. Every figure ties out t
 | `src/models/waterfall_engine.py` | `WaterfallEngine`: inputs, SMM/MDR, 48-month pool amortization (`build_pool_schedule`) |
 | `src/models/waterfall_cashflows.py` | `run_waterfall` (priority of payments + loss allocation), `tranche_summary`, `key_outputs`, `sensitivity_grid` |
 | `tests/test_waterfall_cashflows.py` | Tie-out tests against the Excel base case and the 7 × 5 sensitivity grid |
-| `notebooks/03_waterfall_baseline.ipynb` | Track 3: reads Track 2's calibrated M, runs 4 regimes, IRR / WAL table, 3 stress charts |
+| `notebooks/03_waterfall_baseline.ipynb` | Track 3: reads Track 2's calibrated M, runs 4 scenarios, IRR / WAL table, 3 charts |
 
 ```bash
 pip install -r requirements.txt

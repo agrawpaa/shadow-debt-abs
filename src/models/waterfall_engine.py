@@ -341,59 +341,61 @@ class WaterfallEngine:
 
         return pd.DataFrame(rows, index=mults, columns=sevs)
 
+    def tranche_returns(self, wf: Optional[pd.DataFrame] = None,
+                        cap_principal_to_cash: bool = True) -> pd.DataFrame:
+        """
+        Realized annual IRR, weighted average life (WAL) and principal loss for each tranche.
 
-# --------------------------------------------------------------------------
-# Returns: IRR, WAL, total loss per tranche
-# --------------------------------------------------------------------------
+        IRR treats the original balance as paid in at month 0 and every monthly
+        interest + principal payment (residual for Equity) as cash received.
+        WAL is in years and only applies to tranches that receive principal.
+        Total principal loss counts write-downs plus any balance still unpaid after month 48.
+        """
+        if wf is None:
+            wf = self.run_waterfall(cap_principal_to_cash)
+        paid = wf.iloc[1:]                     # periods 1-48 (row 0 is the starting row)
 
-def _tranche_returns(engine: "WaterfallEngine", wf: Optional[pd.DataFrame] = None,
-                     cap_principal_to_cash: bool = True) -> pd.DataFrame:
-    """
-    Realized IRR, WAL and loss for each tranche, assuming each is bought at par at period 0.
+        rows = []
+        for name, (share_attr, prin_col, loss_col, cash_col, end_col) in TRANCHES.items():
+            original = self.balance * getattr(self, share_attr)
 
-    IRR: monthly rate i solving  -Face + sum_t CF_t / (1+i)^t = 0, annualized as (1+i)^12 - 1.
-    WAL: sum_t (t * principal_t) / sum_t principal_t, in years (only principal actually received).
-    Total loss counts both write-downs and any balance still unpaid after month 48.
-    """
-    if wf is None:
-        wf = engine.run_waterfall(cap_principal_to_cash)
+            # Monthly cash received by the investor
+            cash = paid[cash_col] + (paid[prin_col] if prin_col else 0.0)
+            flows = [-original] + list(cash)
 
-    rows = []
-    for name, (share_attr, prin_col, loss_col, cash_col, end_col) in TRANCHES.items():
-        face = engine.balance * getattr(engine, share_attr)               # original balance
-        prin = wf[prin_col].to_numpy() if prin_col else np.zeros(len(wf))  # principal received
-        cash = wf[cash_col].to_numpy() + prin                              # interest/residual + principal
-        flows = cash.copy()
-        flows[0] = -face                                                   # buy at par at t = 0
-        periods = wf["period"].to_numpy()
-        written_down = wf[loss_col].sum()                                  # reverse-seniority write-downs
-        unpaid = wf[end_col].iloc[-1]                                      # balance left after month 48
-        rows.append({
-            "tranche": name,
-            "original_balance": face,
-            "irr_annual": _irr_annual(flows),
-            "wal_years": (periods * prin).sum() / prin.sum() / 12 if prin.sum() > 0 else np.nan,
-            "principal_written_down": written_down,
-            "unpaid_at_maturity": unpaid,
-            "total_principal_loss_pct": (written_down + unpaid) / face,
-            "money_good": (written_down + unpaid) < 1.0,
-            # month a write-down (not a repayment) drives the balance to zero
-            "wipeout_period": _first_period(wf, (wf[end_col] <= 1e-6) & (wf[loss_col] > 1.0)),
-        })
-    return pd.DataFrame(rows).set_index("tranche")
+            # WAL: average time (years) until principal comes back
+            wal = np.nan
+            if prin_col and paid[prin_col].sum() > 0:
+                wal = (paid["period"] * paid[prin_col]).sum() / paid[prin_col].sum() / 12
+
+            written_down = float(wf[loss_col].sum())
+            unpaid = float(wf[end_col].iloc[-1])
+
+            rows.append({
+                "tranche": name,
+                "original_balance": original,
+                "irr": _annual_irr(flows),
+                "wal_years": wal,
+                "total_cash_received": float(cash.sum()),
+                "principal_written_down": written_down,
+                "ending_balance_unpaid": unpaid,
+                "total_principal_loss_pct": (written_down + unpaid) / original,
+                "money_good": written_down + unpaid < 1.0,
+                # month a write-down (not a payoff) takes the balance to zero
+                "wipeout_period": _first_period(wf, (wf[end_col] <= 1e-6) & (wf[loss_col] > 1.0)),
+            })
+
+        return pd.DataFrame(rows).set_index("tranche")
 
 
-def _irr_annual(flows) -> float:
-    """Annualized IRR of monthly cash flows (BA II Plus CF worksheet, then (1+i)^12 - 1)."""
+def _annual_irr(flows) -> float:
+    """Monthly IRR (same as CF0/C01.../IRR on a BA II Plus), annualized as (1 + i)^12 - 1."""
     flows = np.asarray(flows, dtype=float)
-    t = np.arange(len(flows))
     if flows[1:].sum() <= 0:
         return -1.0
-    npv = lambda i: (flows / (1 + i) ** t).sum()
-    return (1 + brentq(npv, -0.99, 1.0)) ** 12 - 1
-
-
-WaterfallEngine.tranche_returns = _tranche_returns
+    t = np.arange(len(flows))
+    monthly = brentq(lambda i: (flows / (1 + i) ** t).sum(), -0.99, 1.0)
+    return (1 + monthly) ** 12 - 1
 
 
 def _first_period(wf: pd.DataFrame, mask: pd.Series) -> Optional[int]:
