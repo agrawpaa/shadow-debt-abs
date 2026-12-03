@@ -83,7 +83,7 @@ def main() -> None:
     st.sidebar.title("Signal-to-Shock Simulator")
 
     if USING_REPO_ENGINE:
-        st.sidebar.success("Engine: Live `src/models/waterfall_cashflows.py`")
+        st.sidebar.success("Engine: Live `src/models/waterfall_engine.py`")
     else:
         st.sidebar.warning("Engine: Standalone Fallback (place in repo root for live tie-out)")
 
@@ -107,7 +107,7 @@ def main() -> None:
     p1, p2, p3 = st.sidebar.columns(3)
     if p1.button("Base"):
         st.session_state["m_val"] = 1.00
-        st.session_state["sev_val"] = 0.55
+        st.session_state["sev_val"] = 0.65
     if p2.button("Repo Stress"):
         st.session_state["m_val"] = 1.50
         st.session_state["sev_val"] = 0.65
@@ -139,7 +139,8 @@ def main() -> None:
             step=0.05,
         )
 
-    smm = st.sidebar.slider("Prepayment Rate (`SMM`)", 0.005, 0.040, 0.015, 0.005, format="%.3f")
+    # 0.0106 monthly = 12% CPR, the model's base case
+    smm = st.sidebar.slider("Prepayment Rate (`SMM`)", 0.0050, 0.0400, 0.0106, 0.0001, format="%.4f")
     cap_principal_to_cash = st.sidebar.checkbox(
         "Cap Principal to Cash (`cap_principal_to_cash`)",
         value=True,
@@ -161,6 +162,12 @@ def main() -> None:
     c2.metric("CFPB Distress Z-Score", f"{implied.distress_z:+.2f} SD", f"Implied M={implied.default_mult:.2f}x")
     c3.metric("Class B Impairment %", f"{class_b_imp:.2f}%")
     c4.metric("Distance to Impairment", str(dist_info["status"]), f"Breakeven M={dist_info['breakeven_m']}")
+
+    if scenario["source"] == "fallback" or grid_df.attrs.get("source") == "fallback":
+        st.warning(
+            "**Fallback waterfall in use.** The repo engine could not be imported, so these numbers come from a "
+            "separate $100M example deal, not the team's $500M model. Run the app from the repo root."
+        )
 
     if not cap_principal_to_cash:
         st.warning(

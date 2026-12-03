@@ -1,91 +1,108 @@
 """
 dashboard/engine_adapter.py
-Single-source-of-truth bridge to src/models/waterfall_cashflows.py.
+Bridge between the dashboard and the repo engine (src/models/waterfall_engine.py).
+Converts the engine output into the column names app.py reads.
 """
 
 from __future__ import annotations
 
-import inspect
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 try:
-    from src.models import waterfall_cashflows as wf_mod
+    from src.models.waterfall_engine import WaterfallEngine
 
     USING_REPO_ENGINE = True
 except ImportError:
-    wf_mod = None
+    WaterfallEngine = None
     USING_REPO_ENGINE = False
 
+# 12% CPR as a monthly rate, same as the model's base case
+BASE_SMM = 1 - (1 - 0.12) ** (1 / 12)
 
-def _filter_kwargs(fn: Any, candidate_kwargs: dict[str, Any]) -> dict[str, Any]:
-    sig = inspect.signature(fn)
-    return {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+TRANCHE_LABELS = {"Class A": "Class A (Senior)", "Class B": "Class B (Mezzanine)", "Equity": "Equity (First Loss)"}
+
+
+def _engine(default_mult: float, sev: float, smm: float) -> "WaterfallEngine":
+    # the engine takes an annual CPR, the slider is a monthly SMM
+    return WaterfallEngine(default_mult=default_mult, sev=sev, cpr=1 - (1 - smm) ** 12)
 
 
 def run_abs_scenario(
     default_mult: float = 1.0,
-    sev: float = 0.55,
-    smm: float = 0.015,
+    sev: float = 0.65,
+    smm: float = BASE_SMM,
     cap_principal_to_cash: bool = True,
 ) -> dict[str, Any]:
-    if USING_REPO_ENGINE and wf_mod is not None:
-        kwargs = {
-            "default_mult": default_mult,
-            "sev": sev,
-            "smm": smm,
-            "cap_principal_to_cash": cap_principal_to_cash,
-        }
-        engine_cls = getattr(wf_mod, "WaterfallEngine", None)
-        if engine_cls is not None:
-            engine = engine_cls(**_filter_kwargs(engine_cls.__init__, kwargs))
-            pool_df = engine.build_pool_schedule(**_filter_kwargs(engine.build_pool_schedule, kwargs))
-            wf_df = engine.run_waterfall(pool_df, **_filter_kwargs(engine.run_waterfall, kwargs))
-            summary_df = engine.tranche_summary(wf_df)
-            return {"pool": pool_df, "waterfall": wf_df, "summary": summary_df, "source": "repo"}
+    if not USING_REPO_ENGINE:
+        return _fallback_48m_waterfall(default_mult, sev, smm, cap_principal_to_cash)
 
-        pool_df = wf_mod.build_pool_schedule(**_filter_kwargs(wf_mod.build_pool_schedule, kwargs))
-        wf_df = wf_mod.run_waterfall(pool_df, **_filter_kwargs(wf_mod.run_waterfall, kwargs))
-        summary_df = wf_mod.tranche_summary(wf_df)
-        return {"pool": pool_df, "waterfall": wf_df, "summary": summary_df, "source": "repo"}
+    engine = _engine(default_mult, sev, smm)
+    wf = engine.run_waterfall(cap_principal_to_cash=cap_principal_to_cash)
+    pool = engine.pool
+    summary = engine.tranche_summary(wf)
+    returns = engine.tranche_returns(wf)
 
-    return _fallback_48m_waterfall(default_mult, sev, smm, cap_principal_to_cash)
+    summary_df = pd.DataFrame({
+        "Tranche": [TRANCHE_LABELS[t] for t in summary.index],
+        "Initial Balance": summary["original_balance"].round(2).values,
+        "Ending Balance": summary["ending_balance"].round(2).values,
+        "Total Principal Paid": summary["principal_repaid"].round(2).values,
+        "Principal Written Down": summary["principal_written_down"].round(2).values,
+        "Interest / Residual Paid": summary["interest_residual_paid"].round(2).values,
+        "Impairment %": (summary["impairment_pct"] * 100).round(2).values,
+        "WAL (Yrs)": returns["wal_years"].round(2).values,
+    })
+
+    p = pool.iloc[1:]
+    pool_df = pd.DataFrame({
+        "Month": p["period"].values,
+        "Performing Principal": p["end_bal"].values,
+        "Cumulative Defaults": p["defaults"].cumsum().values,
+        "Cumulative Prepayments": p["prepay"].cumsum().values,
+        "Cumulative Recoveries": p["recoveries"].cumsum().values,
+    })
+
+    w = wf.iloc[1:]
+    wf_df = pd.DataFrame({
+        "Month": w["period"].values,
+        "Interest Collected": p["interest"].values,
+        "Principal Collected": (p["total_cash"] - p["interest"]).values,
+        "Excess Spread": w["residual"].values,
+        "Class A Cashflow": (w["a_int"] + w["a_prin"]).values,
+        "Class B Cashflow": (w["b_int"] + w["b_prin"]).values,
+        "Class B Write-Down": w["b_loss"].values,
+    })
+
+    return {"pool": pool_df, "waterfall": wf_df, "summary": summary_df, "source": "repo"}
 
 
 def run_sensitivity_matrix(
     m_grid: list[float] | None = None,
     sev_grid: list[float] | None = None,
-    smm: float = 0.015,
+    smm: float = BASE_SMM,
     cap_principal_to_cash: bool = True,
 ) -> pd.DataFrame:
+    """Class B impairment in percent, rows = M, columns = severity."""
     m_vals = m_grid or [0.75, 1.00, 1.25, 1.50, 1.75, 2.00, 2.25]
     sev_vals = sev_grid or [0.45, 0.55, 0.65, 0.75, 0.85]
-
-    if USING_REPO_ENGINE and wf_mod is not None and hasattr(wf_mod, "sensitivity_grid"):
-        fn = wf_mod.sensitivity_grid
-        kwargs = {
-            "m_values": m_vals,
-            "sev_values": sev_vals,
-            "default_mults": m_vals,
-            "sevs": sev_vals,
-            "smm": smm,
-            "cap_principal_to_cash": cap_principal_to_cash,
-        }
-        res = fn(**_filter_kwargs(fn, kwargs))
-        if isinstance(res, pd.DataFrame):
-            return res
 
     matrix = np.zeros((len(m_vals), len(sev_vals)))
     for i, m in enumerate(m_vals):
         for j, s in enumerate(sev_vals):
-            out = run_abs_scenario(m, s, smm, cap_principal_to_cash)
-            summary = out["summary"]
-            b_row = summary[summary["Tranche"].str.contains("B", case=False)]
-            matrix[i, j] = float(b_row["Impairment %"].iloc[0]) if not b_row.empty else 0.0
+            if USING_REPO_ENGINE:
+                summary = _engine(m, s, smm).tranche_summary(cap_principal_to_cash=cap_principal_to_cash)
+                matrix[i, j] = summary.loc["Class B", "impairment_pct"] * 100
+            else:
+                summary = run_abs_scenario(m, s, smm, cap_principal_to_cash)["summary"]
+                b_row = summary[summary["Tranche"].str.contains("B", case=False)]
+                matrix[i, j] = float(b_row["Impairment %"].iloc[0]) if not b_row.empty else 0.0
 
-    return pd.DataFrame(matrix, index=m_vals, columns=sev_vals)
+    grid = pd.DataFrame(matrix, index=m_vals, columns=sev_vals)
+    grid.attrs["source"] = "repo" if USING_REPO_ENGINE else "fallback"
+    return grid
 
 
 def _fallback_48m_waterfall(

@@ -39,7 +39,7 @@ def compute_implied_shock(
     weekly_parquet: str,
     as_of_date: date,
     originator: str | None = None,
-    base_sev: float = 0.55,
+    base_sev: float = 0.65,
     alpha_m: float = 0.25,
     alpha_s: float = 0.05,
 ) -> ImpliedShock:
