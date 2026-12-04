@@ -28,6 +28,15 @@ TRACK1_PATH = ROOT / "data" / "processed" / "macro_features.csv"
 KPI_PATH = ROOT / "data" / "processed" / "bnpl_lender_kpis.csv"
 OUTPUT_PATH = ROOT / "data" / "processed" / "default_multiplier_summary.csv"
 
+# "ME"/"QE" offset aliases only exist on pandas >=2.2.0; older environments raise
+# ValueError: Invalid frequency. Resolve once at import time and fall back to the
+# legacy "M"/"Q" aliases so the script runs on either.
+try:
+    pd.date_range("2000-01-01", periods=1, freq="ME")
+    MONTH_END, QUARTER_END = "ME", "QE"
+except ValueError:
+    MONTH_END, QUARTER_END = "M", "Q"
+
 FEATURES = ["dti_surge", "savings_contraction", "complaint_velocity"]
 # Coefficients planted in the synthetic target; the validation fit should recover these.
 TRUE_BETAS = {"const": 1.0, "dti_surge": 0.40, "savings_contraction": 0.08, "complaint_velocity": 0.15}
@@ -43,7 +52,7 @@ def generate_mock_fixtures_if_needed(fixture_path: Path = FIXTURE_PATH) -> Path:
 
     fixture_path.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(SEED)
-    dates = pd.date_range(start="2020-12-31", end="2026-06-30", freq="ME")
+    dates = pd.date_range(start="2020-12-31", end="2026-06-30", freq=MONTH_END)
     n = len(dates)
 
     # Simulated squeeze: stimulus-era savings unwind, rising credit, surging complaints
@@ -162,18 +171,37 @@ class SyntheticDTIModel:
         return m + rng.normal(0, noise_sd, len(df))
 
     @staticmethod
+    def structural_multiplier(df: pd.DataFrame) -> pd.Series:
+        """Applies TRUE_BETAS directly to raw-scale features -- no re-estimation. NOT used for
+        the exported predicted_m (see research/memos/week1_credit_baseline.md, "Why we did not
+        export the structural multiplier"). Kept here only as a documented, reproducible
+        diagnostic: TRUE_BETAS was validated against raw feature scales in the synthetic-target
+        check, but savings_contraction's real scale (~20 percentage points, vs dti_surge's 0-1
+        range) makes this formula produce implausible M values (~3x) when applied directly to
+        real data -- the coefficients were never actually tested against real-world magnitudes
+        before this week."""
+        return TRUE_BETAS["const"] + sum(TRUE_BETAS[f] * df[f] for f in FEATURES)
+
+    @staticmethod
     def affirm_target(df: pd.DataFrame, kpis: pd.DataFrame, baseline_quarters: int = 4) -> pd.DataFrame:
         """Collapse monthly features to fiscal quarter-ends and attach M = 30+ DPD / baseline 30+ DPD."""
         k = kpis.assign(date=pd.to_datetime(kpis["period_end"]))[["date", "dpd_30plus_pct"]]
         baseline = k["dpd_30plus_pct"].iloc[:baseline_quarters].mean()
         k["empirical_m"] = k["dpd_30plus_pct"] / baseline
-        q = df.set_index("date").resample("QE").last().reset_index()  # single benchmark borrower
+        q = df.set_index("date").resample(QUARTER_END).last().reset_index()  # single benchmark borrower
         return q.merge(k, on="date", how="inner")
 
     def calibrate_default_multiplier(
-        self, macro_df: pd.DataFrame, kpis: Optional[pd.DataFrame] = None, target: str = "synthetic", **kwargs
+        self, macro_df: pd.DataFrame, kpis: Optional[pd.DataFrame] = None, target: str = "synthetic",
+        exclude_before: Optional[str] = None, **kwargs
     ) -> Tuple[sm.regression.linear_model.RegressionResultsWrapper, pd.DataFrame]:
-        """Fits an auditable OLS (Newey-West HAC errors, since the series are autocorrelated)."""
+        """Fits an auditable OLS (Newey-West HAC errors, since the series are autocorrelated).
+
+        `exclude_before` (target="affirm" only): drops quarters before this date. Diagnostic --
+        tests whether the sign-flipped dti_surge coefficient is driven by the FY2021-22
+        stimulus-unwind quarters (savings rate still falling sharply from its pandemic peak,
+        confounded with Affirm's own post-2022 underwriting tightening). Does not affect
+        `structural_m`, which never re-estimates coefficients in the first place."""
         if target == "synthetic":
             # Income x month panel; errors clustered by month since macro shocks hit every bracket at once
             df = self.build_features(macro_df, kpis, brackets=kwargs.pop("brackets", INCOME_BRACKETS), **kwargs)
@@ -184,6 +212,8 @@ class SyntheticDTIModel:
                 raise ValueError("target='affirm' needs the Affirm KPI table")
             # Affirm M is a portfolio aggregate, so it is paired with the single benchmark borrower
             df = self.affirm_target(self.build_features(macro_df, kpis, **kwargs), kpis)
+            if exclude_before is not None:
+                df = df[df["date"] >= pd.Timestamp(exclude_before)].reset_index(drop=True)
             fit_kw = {"cov_type": "HAC", "cov_kwds": {"maxlags": 1}}
         else:
             raise ValueError(f"unknown target {target!r}")
@@ -191,6 +221,7 @@ class SyntheticDTIModel:
         X = sm.add_constant(df[FEATURES], has_constant="add")
         model = sm.OLS(df["empirical_m"], X).fit(**fit_kw)
         df["predicted_m"] = model.predict(X)
+        df["structural_m"] = self.structural_multiplier(df)
         return model, df
 
 
@@ -225,7 +256,39 @@ if __name__ == "__main__":
     print(f"\nSTAGE 1b: AUDITABLE OLS REGRESSION SUMMARY (target: Affirm 30+ DPD multiplier, macro: {macro_source})")
     print(ols_res.summary())
 
-    # 4. Export parameters for Track 3 Waterfall Engine
+    # 3b. Diagnostic only: re-fit excluding the FY2021-22 stimulus-unwind quarters, to check
+    # whether that window is driving the sign-flipped dti_surge coefficient above. Does not
+    # change what gets exported -- see research/memos/week1_credit_baseline.md.
+    STIMULUS_UNWIND_CUTOFF = "2022-01-01"
+    ols_sub, reg_sub = model_engine.calibrate_default_multiplier(
+        macro_data, kpis, target="affirm", exclude_before=STIMULUS_UNWIND_CUTOFF
+    )
+    print(f"\nSTAGE 1b-sub: SAME FIT, EXCLUDING QUARTERS BEFORE {STIMULUS_UNWIND_CUTOFF} (stimulus-unwind sub-sample)")
+    print(f"({len(reg_sub)} quarters remain, vs {len(reg_df)} in the full sample)")
+    print(ols_sub.summary())
+
+    # 3c. Diagnostic only: the structural formula (TRUE_BETAS applied directly to raw features,
+    # no re-estimation) was considered as the exported multiplier per this week's brief, but
+    # produces an implausible value -- see structural_multiplier()'s docstring and the memo.
+    print(f"\nSTAGE 1c: STRUCTURAL FORMULA ON RAW FEATURES (considered, rejected)")
+    print(f"structural_m, latest quarter: {reg_df['structural_m'].iloc[-1]:.3f}x  (implausible -- not exported)")
+
+    # 3d. Diagnostic only: standardizing (z-scoring) the three regressors before fitting --
+    # the textbook fix for one regressor dominating due to units. Fitted *predictions* are
+    # mathematically identical to the raw-scale fit (standardizing is a linear reparameterization),
+    # which is itself useful evidence: the sign-flipped dti_surge coefficient survives this
+    # transformation, so it is not a scaling artifact of the raw-scale fit.
+    Z = reg_df[FEATURES].apply(lambda c: (c - c.mean()) / c.std())
+    Xz = sm.add_constant(Z)
+    ols_z = sm.OLS(reg_df["empirical_m"], Xz).fit(cov_type="HAC", cov_kwds={"maxlags": 1})
+    print(f"\nSTAGE 1d: SAME FIT, STANDARDIZED REGRESSORS (diagnostic -- predictions unchanged)")
+    print(pd.DataFrame({"coef": ols_z.params, "p_value": ols_z.pvalues}).round(4))
+
+    # 4. Export parameters for Track 3 Waterfall Engine.
+    # predicted_m is the Affirm-FITTED multiplier (unchanged from prior weeks) -- Track 3's own
+    # notebook spec already expects to read ~1.60x from this column. The structural-formula
+    # alternative this week's brief suggested was tested (3c/3d above) and rejected as less
+    # trustworthy, not more -- see research/memos/week1_credit_baseline.md for the full writeup.
     reg_df["macro_source"] = macro_source
     reg_df["date"] = reg_df["date"].dt.strftime("%Y-%m-%d")
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
